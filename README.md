@@ -1,4 +1,4 @@
-# @module-federation/vite: Angular shared deps cause duplicate module instances (NG0203)
+# @module-federation/vite: Angular shared deps wrapped in async modules break synchronous rendering
 
 ## Environment
 
@@ -12,129 +12,130 @@
 | Node.js                         | 22.x          |
 | OS                              | macOS Sequoia |
 
-## Description
+## Reproduction
 
-When using `@module-federation/vite` with Angular, the plugin wraps shared dependency imports with async `__loadShare__` calls (top-level `await`). This creates two related problems:
-
-### Problem 1: Shared deps with async wrapping
-
-When Angular packages are listed in the `shared` configuration, the plugin transforms every `import { X } from '@angular/core'` into:
-
-```javascript
-const e = await loadShare('@angular/core', { ... });
-const { Component, ... } = e;
-```
-
-This makes `@angular/core` an **async ES module** (top-level `await`). While this works in small apps, in large applications with deep module graphs, the async boundary can break Angular's synchronous rendering context — `instructionState.lFrame.lView` may be `null` when template instructions like `ɵɵprojection()` execute, causing `TypeError: Cannot read properties of null (reading '15')`.
-
-### Problem 2: Mismatched shared config causes duplicate Angular instances (this repro)
-
-When the host has Angular in `shared` but the remote does not (or vice versa), the remote bundles its own copy of `@angular/core`. At runtime, two separate `@angular/core` instances exist — each with its own `instructionState`, `InjectionToken` identities, and DI context. When the host renders a remote component, the remote's `inject()` call uses the remote's `@angular/core` while the injector tree is from the host's `@angular/core`. This causes:
-
-```
-ERROR NG0203: inject() must be called from an injection context
-```
-
-**This is the scenario reproduced in this repo.**
-
-## Steps to Reproduce
+**Minimal repro repo**: https://github.com/AlonMiz/mf-vite-angular-repro
 
 ```bash
-git clone <this-repo>
+git clone https://github.com/AlonMiz/mf-vite-angular-repro.git
 cd mf-vite-angular-repro
 npm install
 npm run build
+```
+
+After building, inspect the generated output:
+
+```bash
+# The host's index chunk imports Angular through an async __loadShare__ wrapper:
+cat host/dist/assets/index-*.js | head -1
+# → imports from "__mfe_internal__host_app__loadShare___mf_0_angular_mf_1_core__loadShare__"
+
+# The wrapper uses top-level await:
+cat host/dist/assets/__mfe_internal__host_app__loadShare___mf_0_angular_mf_1_core__loadShare__*.js
+# → contains: const e = await initPromise.then(...)
+```
+
+To see the runtime crash (with mismatched shared config):
+
+```bash
+# Edit remote/vite.config.ts: change `shared: { ... }` to `shared: {}`
+npm run build
 npm run preview
-# Open http://localhost:4173/remote in browser
-# Open DevTools console → see NG0203 error
+# Open http://localhost:4173/remote → NG0203 in console
+```
+
+## Description
+
+When Angular packages (`@angular/core`, `@angular/common`, etc.) are listed in the `shared` configuration, `@module-federation/vite` transforms every import like:
+
+```typescript
+import {Component} from '@angular/core';
+```
+
+Into an async wrapper module (`__loadShare__`):
+
+```javascript
+// __mfe_internal__host_app__loadShare___mf_0_angular_mf_1_core__loadShare__.js
+const e = await initPromise.then(_ => _.loadShare('@angular/core', {
+  version: '21.2.11',
+  scope: 'default',
+  shareConfig: { singleton: true, requiredVersion: '21.2.11' }
+}));
+const { Component, ... } = e;
+export { Component, ... };
+```
+
+This `await` makes `@angular/core` an **async ES module** (top-level await). Angular's rendering pipeline is fundamentally synchronous — it relies on module-level state (`instructionState.lFrame.lView`) being set and read within the same synchronous execution context.
+
+### What breaks in large applications
+
+In a large Angular application with deep module dependency graphs:
+
+1. `executeTemplate()` sets `instructionState.lFrame.lView = lView` (synchronous)
+2. Calls `templateFn(rf, ctx)` — the template function imports from `@angular/core`
+3. The async module boundary from `__loadShare__` can cause a microtask yield
+4. `instructionState.lFrame.lView` gets cleared across the async boundary
+5. `ɵɵprojection()` → `getLView()` → `null` → `null[15]` → crash:
+
+```
+TypeError: Cannot read properties of null (reading '15')
+    at ɵɵprojection (core.js)
+```
+
+### What breaks with mismatched shared config
+
+If the host has Angular in `shared` but the remote does not (or vice versa), the remote bundles its own `@angular/core`. Two separate instances exist at runtime, each with its own `instructionState` and `InjectionToken` identities:
+
+```
+ERROR NG0203: inject() must be called from an injection context
+    at inject (routes-Kc23pmTI.js)        ← remote's @angular/core
+    at Da.hydrate (core-AVbxNcAJ.js)       ← host's @angular/core
 ```
 
 ## Expected Behavior
 
-The host app loads the remote module's routes via Module Federation. The remote's `RemotePageComponent` renders inside the host's router outlet. Angular's DI system works across the federation boundary because `@angular/core` is a shared singleton.
+Angular packages declared as `shared: { singleton: true }` should be resolved **synchronously** and shared as a single instance across host and all remotes. The `eager: true` option should prevent async wrapping entirely.
 
 ## Actual Behavior
 
+1. **All shared deps are wrapped in async modules** — the `__loadShare__` wrapper always uses `await`, regardless of `eager: true` or `singleton: true`
+2. **No warning on mismatched shared config** — when host and remote have different shared configs, duplicate Angular instances are silently created
+3. **Both host AND remote bundle full copies of Angular** — even with `singleton: true`, both `host/dist/assets/core-AVbxNcAJ.js` (303KB) and `remote/dist/assets/core-AVbxNcAJ.js` (303KB) exist as fallback copies
+
+## Build output evidence
+
+After `npm run build`, both host and remote contain full Angular bundles:
+
 ```
-ERROR NG0203: inject() must be called from an injection context
-    at inject (routes-Kc23pmTI.js:4:2253)        ← remote's @angular/core
-    at Da.hydrate (core-AVbxNcAJ.js:2:8553)       ← host's @angular/core
-    at Da.get (core-AVbxNcAJ.js:2:7854)
-    at getStandaloneInjector (routes-Kc23pmTI.js)  ← remote's @angular/core
-    at createComponent (core-AVbxNcAJ.js)          ← host's @angular/core
-```
-
-The remote component fails to render. The host app continues to work but the remote route shows nothing.
-
-## Root Cause Analysis
-
-### The duplicate module problem
-
-The `@module-federation/vite` plugin handles shared dependencies by:
-
-1. **Host side**: Wrapping imports with `__loadShare__` (async) — the host registers its bundled copy as the shared instance
-2. **Remote side**: If `shared` config matches, the remote also wraps imports with `__loadShare__` and resolves to the host's copy at runtime
-
-**But** if the remote's `shared` config doesn't include Angular (e.g., `shared: {}`), the remote bundles its own `@angular/core` directly. At runtime:
-
-- Host uses `@angular/core` from `host/dist/assets/core-AVbxNcAJ.js`
-- Remote uses `@angular/core` from `remote/dist/assets/routes-Kc23pmTI.js` (inlined)
-- These are **two separate module instances** with separate `instructionState` objects
-- Angular's `inject()` checks `_currentInjector` which is set by the host's copy
-- The remote's `inject()` reads from its own `_currentInjector` → `null` → NG0203
-
-### The async wrapping problem (in larger apps)
-
-Even when both host and remote have matching `shared` configs, the `__loadShare__` wrapper uses `await`:
-
-```javascript
-// Generated by @module-federation/vite
-const e = await initPromise.then(_ => _.loadShare('@angular/core', {...}));
+host/dist/assets/core-AVbxNcAJ.js     303.39 KB  ← host's fallback copy
+remote/dist/assets/core-AVbxNcAJ.js   303.39 KB  ← remote's fallback copy
 ```
 
-This `await` makes the module async. In Angular's rendering pipeline:
+And async wrapper modules:
 
-1. `executeTemplate()` sets `instructionState.lFrame.lView = lView` (synchronous)
-2. Calls `templateFn(rf, ctx)` — but if `templateFn` is in an async module...
-3. The async module boundary can cause a microtask yield
-4. `instructionState.lFrame.lView` gets cleared
-5. `ɵɵprojection()` → `getLView()` → `null` → `null[15]` → crash
-
-This doesn't reproduce in minimal apps (the `await` resolves before rendering starts) but does in large apps with deep async module dependency chains.
-
-## How to toggle between scenarios
-
-In `remote/vite.config.ts`, toggle the `shared` config:
-
-```typescript
-// Scenario A: No shared Angular → NG0203 (CRASHES)
-shared: {},
-
-// Scenario B: Shared Angular → works in this minimal app
-// shared: {
-//   '@angular/core': { singleton: true, requiredVersion: '21.2.11' },
-//   '@angular/common': { singleton: true, requiredVersion: '21.2.11' },
-//   '@angular/router': { singleton: true, requiredVersion: '21.2.11' },
-//   '@angular/platform-browser': { singleton: true, requiredVersion: '21.2.11' },
-// },
+```
+host/dist/assets/__mfe_internal__host_app__loadShare___mf_0_angular_mf_1_core__loadShare__.js    12.69 KB
+remote/dist/assets/__mfe_internal__remote_app__loadShare___mf_0_angular_mf_1_core__loadShare__.js  12.70 KB
 ```
 
 ## Suggested Fixes
 
-1. **Enforce shared dep consistency**: When the host declares `@angular/core` as shared, the plugin should warn or error if a remote doesn't also declare it as shared. Currently, mismatched configs silently produce duplicate modules.
+1. **Support synchronous shared dep resolution for the host**: The host already has Angular bundled — there's no need for async resolution. Use `loadShareSync` or resolve eagerly when `eager: true` is set.
 
-2. **Support synchronous shared dep resolution**: The `__loadShare__` wrapper should support synchronous resolution for the host (which already has the module bundled). Use `loadShareSync` or resolve eagerly when `eager: true` is set.
+2. **Respect `eager: true`**: When a shared dep is marked `eager: true`, inline it synchronously instead of wrapping with `__loadShare__`.
 
-3. **Detect Angular and auto-share**: Since Angular packages are stateful singletons (they use module-level `instructionState`), the plugin could automatically detect and share them, similar to how webpack's `ModuleFederationPlugin` handles `singleton: true` with `strictVersion`.
+3. **Enforce shared dep consistency**: When the host declares `@angular/core` as shared with `singleton: true`, warn or error if a remote doesn't also declare it.
 
-4. **Provide a `sync: true` shared option**: Allow users to opt specific shared deps into synchronous resolution, bypassing the `await` wrapper entirely.
+4. **Provide a `sync: true` shared option**: Allow users to opt specific shared deps into synchronous resolution, bypassing the `await` wrapper entirely. This is critical for frameworks like Angular that rely on synchronous module-level state.
+
+5. **Don't bundle fallback copies for `singleton: true` deps**: If a dep is `singleton: true`, the remote should not bundle a fallback copy — it should always resolve from the host.
 
 ## Files
 
 | File                                      | Purpose                                                 |
 | ----------------------------------------- | ------------------------------------------------------- |
 | `host/vite.config.ts`                     | Federation host config with Angular in shared deps      |
-| `remote/vite.config.ts`                   | Federation remote config — toggle shared to reproduce   |
+| `remote/vite.config.ts`                   | Federation remote config — toggle shared to see crash   |
 | `host/src/app/layout.component.ts`        | Host component with `<ng-content>` (content projection) |
 | `remote/src/app/remote-page.component.ts` | Remote component with `<ng-content>`                    |
 | `remote/src/app/routes.ts`                | Exposed routes module loaded by host via federation     |

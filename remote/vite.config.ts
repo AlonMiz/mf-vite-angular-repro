@@ -33,16 +33,18 @@ export default defineConfig({
        * Toggle between scenarios by commenting/uncommenting the shared config:
        */
 
-      // --- Scenario A: No shared Angular → NG0203 (CRASHES) ---
-      shared: {},
+      // --- Default: Shared Angular as singleton (the correct config) ---
+      // The __loadShare__ wrapper uses top-level `await`, making @angular/core
+      // an async module. This breaks Angular's synchronous rendering in large apps.
+      shared: {
+        '@angular/core': { singleton: true, requiredVersion: '21.2.11' },
+        '@angular/common': { singleton: true, requiredVersion: '21.2.11' },
+        '@angular/router': { singleton: true, requiredVersion: '21.2.11' },
+        '@angular/platform-browser': { singleton: true, requiredVersion: '21.2.11' },
+      },
 
-      // --- Scenario B: Shared Angular with async wrapping (uncomment to test) ---
-      // shared: {
-      //   '@angular/core': { singleton: true, requiredVersion: '21.2.11' },
-      //   '@angular/common': { singleton: true, requiredVersion: '21.2.11' },
-      //   '@angular/router': { singleton: true, requiredVersion: '21.2.11' },
-      //   '@angular/platform-browser': { singleton: true, requiredVersion: '21.2.11' },
-      // },
+      // --- Scenario B: No shared Angular → NG0203 (uncomment to see crash) ---
+      // shared: {},
 
       dts: false,
     }),
