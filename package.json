@@ -1,0 +1,21 @@
+{
+  "name": "mf-vite-angular-repro",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Minimal reproduction: @module-federation/vite wraps Angular shared deps in async modules, breaking ɵɵprojection",
+  "workspaces": [
+    "host",
+    "remote"
+  ],
+  "scripts": {
+    "build": "npm run build:remote && npm run build:host",
+    "build:host": "npm run -w host build",
+    "build:remote": "npm run -w remote build",
+    "preview": "npm run preview:remote & sleep 1 && npm run preview:host",
+    "preview:host": "npm run -w host preview",
+    "preview:remote": "npm run -w remote preview",
+    "dev": "npm run dev:remote & sleep 2 && npm run dev:host",
+    "dev:host": "npm run -w host dev",
+    "dev:remote": "npm run -w remote dev"
+  }
+}
